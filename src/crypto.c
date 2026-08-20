@@ -18,6 +18,8 @@
 #include "compat.h"
 #include "log.h"
 
+#define METADATA_DISCOVERY_LIMIT (64ULL * 1024ULL * 1024ULL)
+
 /* ============================================================================
  * Low-level AES block operations
  * ============================================================================
@@ -267,41 +269,109 @@ crypto_state_t *crypto_lookup_state(uint64_t crypto_id) {
  * ============================================================================
  */
 
-/* Parse DER blob for KEK: salt (tag 0x85/len 0x10), iterations (tag 0x84),
- * wrapped_kek (tag 0x83/len 0x28). */
-static bool parse_kek_blob(uint8_t *data, size_t len,
-                            uint8_t **salt, uint32_t *iterations,
-                            uint8_t **wrapped_kek) {
-    *salt        = NULL;
-    *iterations  = 0;
-    *wrapped_kek = NULL;
+typedef struct {
+    const uint8_t *wrapped;
+    const uint8_t *salt;
+    uint64_t       iterations;
+    uint32_t       flags;
+} parsed_kek_t;
 
-    for (size_t idx = 0; idx + 2 < len; idx++) {
-        if (data[idx] == 0x83 && data[idx+1] == 0x28 && idx + 2 + 40 <= len)
-            *wrapped_kek = data + idx + 2;
+typedef struct {
+    const uint8_t *wrapped;
+    uint8_t        uuid[16];
+    uint32_t       flags;
+} parsed_vek_t;
 
-        if (data[idx] == 0x84) {
-            uint8_t length = data[idx+1];
-            if (length <= 8 && idx + 2 + length <= len) {
-                *iterations = 0;
-                for (uint8_t i = 0; i < length; i++)
-                    *iterations = (*iterations << 8) | data[idx + 2 + i];
-            }
-        }
+/* Read one definite-length DER TLV.  APFS key blobs use single-byte tags but
+ * may use either short- or long-form lengths. */
+static bool der_read_tlv(const uint8_t **cursor, const uint8_t *end,
+                         uint8_t expected_tag,
+                         const uint8_t **value, size_t *value_len) {
+    const uint8_t *p = *cursor;
+    if (p >= end || *p++ != expected_tag || p >= end) return false;
 
-        if (data[idx] == 0x85 && data[idx+1] == 0x10 && idx + 2 + 16 <= len)
-            *salt = data + idx + 2;
+    uint8_t lb = *p++;
+    size_t len = 0;
+    if ((lb & 0x80) == 0) {
+        len = lb;
+    } else {
+        size_t n = lb & 0x7f;
+        if (n == 0 || n > sizeof(size_t) || (size_t)(end - p) < n)
+            return false;
+        for (size_t i = 0; i < n; i++)
+            len = (len << 8) | *p++;
     }
-    return (*salt && *iterations > 0 && *wrapped_kek);
+    if ((size_t)(end - p) < len) return false;
+
+    *value = p;
+    *value_len = len;
+    *cursor = p + len;
+    return true;
 }
 
-/* Parse DER blob for wrapped VEK (tag 0x83/len 0x28). */
-static uint8_t *parse_vek_blob(uint8_t *data, size_t len) {
-    for (size_t idx = 0; idx + 2 < len; idx++) {
-        if (data[idx] == 0x83 && data[idx+1] == 0x28 && idx + 2 + 40 <= len)
-            return data + idx + 2;
-    }
-    return NULL;
+/* Decode the common authenticated key header and return a cursor positioned
+ * at the key-specific fields inside the context-3 body. */
+static bool parse_key_header(const uint8_t *data, size_t len,
+                             const uint8_t **fields,
+                             const uint8_t **fields_end,
+                             uint8_t uuid[16], uint32_t *flags) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+    const uint8_t *v = NULL;
+    size_t n = 0;
+
+    if (!der_read_tlv(&p, end, 0x30, &v, &n)) return false;
+    p = v;
+    end = v + n;
+    if (!der_read_tlv(&p, end, 0x80, &v, &n) ||
+        !der_read_tlv(&p, end, 0x81, &v, &n) || n != 32 ||
+        !der_read_tlv(&p, end, 0x82, &v, &n) || n != 8 ||
+        !der_read_tlv(&p, end, 0xa3, &v, &n))
+        return false;
+
+    p = v;
+    end = v + n;
+    if (!der_read_tlv(&p, end, 0x80, &v, &n) || n > 8 ||
+        !der_read_tlv(&p, end, 0x81, &v, &n) || n != 16)
+        return false;
+    memcpy(uuid, v, 16);
+    if (!der_read_tlv(&p, end, 0x82, &v, &n) || n < 4 || n > 22)
+        return false;
+    *flags = get_u32(v);
+    *fields = p;
+    *fields_end = end;
+    return true;
+}
+
+static bool parse_kek_blob(const uint8_t *data, size_t len,
+                           parsed_kek_t *kek) {
+    const uint8_t *p = NULL, *end = NULL, *v = NULL;
+    size_t n = 0;
+    uint8_t uuid[16];
+    memset(kek, 0, sizeof(*kek));
+    if (!parse_key_header(data, len, &p, &end, uuid, &kek->flags))
+        return false;
+    if (!der_read_tlv(&p, end, 0x83, &v, &n) || n != 40) return false;
+    kek->wrapped = v;
+    if (!der_read_tlv(&p, end, 0x84, &v, &n) || n == 0 || n > 8)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        kek->iterations = (kek->iterations << 8) | v[i];
+    if (!der_read_tlv(&p, end, 0x85, &v, &n) || n != 16) return false;
+    kek->salt = v;
+    return kek->iterations > 0;
+}
+
+static bool parse_vek_blob(const uint8_t *data, size_t len,
+                           parsed_vek_t *vek) {
+    const uint8_t *p = NULL, *end = NULL, *v = NULL;
+    size_t n = 0;
+    memset(vek, 0, sizeof(*vek));
+    if (!parse_key_header(data, len, &p, &end, vek->uuid, &vek->flags))
+        return false;
+    if (!der_read_tlv(&p, end, 0x83, &v, &n) || n != 40) return false;
+    vek->wrapped = v;
+    return true;
 }
 
 /* ============================================================================
@@ -311,13 +381,24 @@ static uint8_t *parse_vek_blob(uint8_t *data, size_t len) {
 
 bool crypto_find_and_decrypt_keybag(uint8_t **keybag_data, size_t *keybag_len) {
     if (!g_data || g_data_size < 36) return false;   /* #10: null/size guard */
-    uint8_t *nxsb = memmem(g_data, g_data_size, "NXSB", 4);
-    if (!nxsb) return false;
-    if ((nxsb - g_data) < 32) return false;           /* #9: underflow guard */
+    uint8_t *container = NULL;
 
-    size_t container_offset  = (size_t)(nxsb - g_data) - 32;
+    /* find_partition() has already resolved the container geometry.  Use it
+     * directly instead of rescanning the entire image for a four-byte magic. */
+    if (g_partition_offset + 36 <= g_data_size &&
+        memcmp(g_data + g_partition_offset + 32, "NXSB", 4) == 0) {
+        container = g_data + g_partition_offset;
+    } else {
+        size_t search_size = g_data_size;
+        if (search_size > METADATA_DISCOVERY_LIMIT)
+            search_size = (size_t)METADATA_DISCOVERY_LIMIT;
+        uint8_t *nxsb = memmem(g_data, search_size, "NXSB", 4);
+        if (!nxsb || (nxsb - g_data) < 32) return false; /* #9: underflow guard */
+        container = nxsb - 32;
+    }
+
+    size_t container_offset  = (size_t)(container - g_data);
     g_container_offset       = container_offset;
-    uint8_t *container       = g_data + container_offset;
 
     memcpy(g_container_uuid, container + 72, 16);
 
@@ -377,115 +458,104 @@ bool crypto_find_volume_uuid(void) {
 }
 
 bool crypto_derive_vek_from_password(keybag_t *keybag) {
-    uint8_t  *vek_data      = NULL;
-    size_t    vek_data_len  = 0;
-    uint8_t  *kek_salt      = NULL;
-    uint32_t  kek_iterations = 0;
-    uint8_t  *kek_wrapped   = NULL;
+    bool ok = false;
 
-    /* #4/#5: vol_kb_dec must outlive the inner block (kek_salt/kek_wrapped point
-     * into it and are used after the loop).  Heap-alloc so size tracks g_block_size. */
+    /* A container keybag may hold several volume-key/keybag pairs, and each
+     * volume keybag may hold several password KEKs.  Try the candidates as
+     * pairs matched by volume UUID; choosing the last tag-2/tag-3 entry (the
+     * previous behaviour) fails on perfectly healthy multi-volume APFS
+     * containers. */
     uint8_t *vol_kb_dec = malloc(g_block_size);
     if (!vol_kb_dec) return false;
 
     for (int i = 0; i < keybag->count; i++) {
-        keybag_entry_t *entry = &keybag->entries[i];
+        keybag_entry_t *ref = &keybag->entries[i];
+        if (ref->tag != 3 || ref->keylen < 16) continue;
 
-        if (entry->tag == 2) {
-            vek_data     = entry->key_data;
-            vek_data_len = entry->keylen;
-            LOG_EXEC_ONLY("  Found wrapped VEK (%zu bytes)", vek_data_len);
-        } else if (entry->tag == 3 && entry->keylen >= 8) {
-            uint64_t vol_kb_block  = get_u64(entry->key_data);
-            LOG_EXEC_ONLY("  Found volume keybag at block %llu",
-                       (unsigned long long)vol_kb_block);
+        keybag_entry_t *vek_entry = crypto_find_keybag_entry(keybag, ref->uuid, 2);
+        if (!vek_entry) continue;
 
-            size_t vol_kb_offset = g_partition_offset + vol_kb_block * g_block_size;
-            if (vol_kb_offset + g_block_size <= g_data_size) {
-                uint8_t *vol_kb_enc = g_data + vol_kb_offset;
+        uint64_t vol_kb_block = get_u64(ref->key_data);
+        uint64_t vol_kb_count = get_u64(ref->key_data + 8);
+        if (vol_kb_count == 0) continue;
+        LOG_EXEC_ONLY("  Trying volume keybag at block %llu",
+                      (unsigned long long)vol_kb_block);
 
-                aes_xts_ctx_t vol_ctx;
-                crypto_aes_xts_init(&vol_ctx, entry->uuid, entry->uuid);
-                int      sf  = (int)(g_block_size / 512);
-                uint64_t sno = vol_kb_block * sf;
-                (void)crypto_aes_xts_decrypt_with_sector_offset(&vol_ctx,
-                    vol_kb_enc, vol_kb_dec, g_block_size, sno, 0);
+        size_t vol_kb_offset = g_partition_offset + vol_kb_block * g_block_size;
+        if (vol_kb_offset + g_block_size > g_data_size) continue;
 
-                uint16_t vol_nkeys = get_u16(vol_kb_dec + 34);
-                size_t   vol_off   = 48;
-                for (int j = 0; j < vol_nkeys && j < 10; j++) {
-                    if (vol_off + 24 > g_block_size) break;
-                    uint16_t v_tag    = get_u16(vol_kb_dec + vol_off + 16);
-                    uint16_t v_keylen = get_u16(vol_kb_dec + vol_off + 18);
-                    if (vol_off + 24 + v_keylen > g_block_size) break;
-                    if (v_tag == 3) {
-                        uint8_t *kek_blob = vol_kb_dec + vol_off + 24;
-                        if (parse_kek_blob(kek_blob, v_keylen,
-                                           &kek_salt, &kek_iterations,
-                                           &kek_wrapped))
-                            LOG_EXEC_ONLY("  Found KEK info: iterations=%u", kek_iterations);
-                    }
-                    vol_off += (24 + v_keylen + 15) & ~15;
-                }
-            }
+        aes_xts_ctx_t vol_ctx;
+        crypto_aes_xts_init(&vol_ctx, ref->uuid, ref->uuid);
+        uint64_t sno = vol_kb_block * (uint64_t)(g_block_size / 512);
+        (void)crypto_aes_xts_decrypt_with_sector_offset(&vol_ctx,
+            g_data + vol_kb_offset, vol_kb_dec, g_block_size, sno, 0);
+
+        if (get_u32(vol_kb_dec + 24) != 0x72656373) continue; /* 'recs' */
+
+        keybag_t recs = {0};
+        if (!crypto_parse_keybag(vol_kb_dec, g_block_size, &recs)) continue;
+
+        parsed_vek_t vek;
+        if (!parse_vek_blob(vek_entry->key_data, vek_entry->keylen, &vek)) {
+            crypto_free_keybag(&recs);
+            continue;
         }
+
+        for (int j = 0; j < recs.count && !ok; j++) {
+            keybag_entry_t *kek_entry = &recs.entries[j];
+            if (kek_entry->tag != 3) continue;
+
+            parsed_kek_t kek;
+            if (!parse_kek_blob(kek_entry->key_data, kek_entry->keylen, &kek))
+                continue;
+
+            uint8_t derived_key[32] = {0};
+            uint8_t unwrapped_kek[32] = {0};
+            size_t kek_len = 0;
+            size_t vek_len = 0;
+
+            LOG_EXEC_ONLY("  Trying password KEK (%llu PBKDF2 iterations, AES-%u)",
+                          (unsigned long long)kek.iterations,
+                          (kek.flags & 2) ? 128U : 256U);
+            if (crypto_pbkdf2_sha256(g_password, strlen(g_password),
+                                      kek.salt, 16, (int)kek.iterations,
+                                      derived_key, sizeof(derived_key)) &&
+                crypto_aes_key_unwrap(kek.wrapped,
+                                      (kek.flags & 2) ? 24 : 40,
+                                      derived_key, (kek.flags & 2) ? 16 : 32,
+                                      unwrapped_kek, &kek_len) &&
+                kek_len == ((kek.flags & 2) ? 16U : 32U) &&
+                crypto_aes_key_unwrap(vek.wrapped,
+                                      (vek.flags & 2) ? 24 : 40,
+                                      unwrapped_kek, kek_len,
+                                      g_vek, &vek_len) &&
+                vek_len == ((vek.flags & 2) ? 16U : 32U)) {
+                if (vek.flags & 2) {
+                    uint8_t hash_input[32];
+                    uint8_t digest[SHA256_DIGEST_LENGTH];
+                    memcpy(hash_input, g_vek, 16);
+                    memcpy(hash_input + 16, vek.uuid, 16);
+                    SHA256(hash_input, sizeof(hash_input), digest);
+                    memcpy(g_vek + 16, digest, 16);
+                    OPENSSL_cleanse(hash_input, sizeof(hash_input));
+                    OPENSSL_cleanse(digest, sizeof(digest));
+                }
+                crypto_aes_xts_init(&g_aes_xts, g_vek, g_vek + 16);
+                g_encryption_enabled = true;
+                LOG_EXEC_ONLY("  VEK derived successfully");
+                ok = true;
+            }
+
+            OPENSSL_cleanse(derived_key, sizeof(derived_key));
+            OPENSSL_cleanse(unwrapped_kek, sizeof(unwrapped_kek));
+        }
+        crypto_free_keybag(&recs);
+        if (ok) break;
     }
 
-    bool    ok            = false;
-    uint8_t derived_key[32]   = {0};
-    uint8_t unwrapped_kek[32] = {0};
+    if (!ok)
+        LOG_EXEC_ONLY("  No volume/password key pair could unlock a VEK");
 
-    if (!kek_salt || !kek_wrapped || kek_iterations == 0) {
-        LOG_EXEC_ONLY("  No KEK info found");
-        goto done;
-    }
-    if (!vek_data) {
-        LOG_EXEC_ONLY("  No VEK data found");
-        goto done;
-    }
-
-    LOG_EXEC_ONLY("  Deriving KEK with PBKDF2 (%u iterations)...", kek_iterations);
-
-    if (!crypto_pbkdf2_sha256(g_password, strlen(g_password),
-                               kek_salt, 16, (int)kek_iterations,
-                               derived_key, 32)) {
-        LOG_EXEC_ONLY("  PBKDF2 failed");
-        goto done;
-    }
-
-    size_t unwrapped_len = 0;
-    if (!crypto_aes_key_unwrap(kek_wrapped, 40, derived_key, 32,
-                                unwrapped_kek, &unwrapped_len)) {
-        LOG_EXEC_ONLY("  KEK unwrap failed — wrong password?");
-        goto done;
-    }
-
-    uint8_t *wrapped_vek = parse_vek_blob(vek_data, vek_data_len);
-    if (!wrapped_vek) {
-        LOG_EXEC_ONLY("  Could not parse wrapped VEK");
-        goto done;
-    }
-
-    size_t vek_len = 0;
-    if (!crypto_aes_key_unwrap(wrapped_vek, 40, unwrapped_kek, 32,
-                                g_vek, &vek_len)) {
-        LOG_EXEC_ONLY("  VEK unwrap failed");
-        goto done;
-    }
-    if (vek_len != 32) {
-        LOG_EXEC_ONLY("  Invalid VEK length: %zu", vek_len);
-        goto done;
-    }
-
-    crypto_aes_xts_init(&g_aes_xts, g_vek, g_vek + 16);
-    g_encryption_enabled = true;
-    LOG_EXEC_ONLY("  VEK derived successfully");
-    ok = true;
-
-done:
-    /* Scrub sensitive key material from the stack before returning. */
-    OPENSSL_cleanse(derived_key,   sizeof(derived_key));
-    OPENSSL_cleanse(unwrapped_kek, sizeof(unwrapped_kek));
     free(vol_kb_dec);
     return ok;
 }
