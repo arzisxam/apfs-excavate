@@ -93,7 +93,7 @@ else
     endif
     # -lcompression is Apple-only; LZFSE is stubbed out on Linux.
     # -pthread is needed at both compile and link time on Linux.
-    PLATFORM_CFLAGS  = $(OPENSSL_CFLAGS) -pthread
+    PLATFORM_CFLAGS  = $(OPENSSL_CFLAGS) -D_DEFAULT_SOURCE -pthread
     PLATFORM_LDFLAGS = $(OPENSSL_LDFLAGS) -lz -lpthread
 endif
 

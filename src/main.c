@@ -30,6 +30,8 @@
 #include <sys/mount.h>   /* statfs on macOS */
 #include <spawn.h>
 #include <sys/wait.h>
+#elif defined(__linux__)
+#include <sys/vfs.h>     /* statfs on Linux */
 #endif
 
 #include <openssl/crypto.h>
@@ -63,6 +65,7 @@ static void print_usage(const char *prog) {
     printf("Usage: %s <image> [output_dir] [options]\n\n", prog);
     printf("Options:\n");
     printf("  --password PWD      Password for encrypted volumes\n");
+    printf("  --password-stdin    Read the encrypted-volume password from stdin\n");
     printf("  --workers N         Scan threads (1–64, default 1; SSD only —\n");
     printf("                      multiple workers hurt performance on HDD)\n");
     printf("  --no-resume         Ignore existing checkpoints, start fresh\n");
@@ -1320,6 +1323,8 @@ int main(int argc, char *argv[]) {
 
     const char *image_path = argv[1];
     const char *output_dir = NULL;
+    bool        password_stdin = false;
+    char       *owned_password = NULL;
     char        default_output[MAX_PATH_LEN];
     char        files_dir[MAX_PATH_LEN];    /* output_dir/recovered_files  — named files */
     char        orphan_dir[MAX_PATH_LEN];  /* output_dir/recovered_orphans — no-path files */
@@ -1329,6 +1334,8 @@ int main(int argc, char *argv[]) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--password") == 0 && i + 1 < argc) {
             g_password = argv[++i];
+        } else if (strcmp(argv[i], "--password-stdin") == 0) {
+            password_stdin = true;
         } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
             g_workers = atoi(argv[++i]);
             if (g_workers < 1)  g_workers = 1;
@@ -1392,6 +1399,31 @@ int main(int argc, char *argv[]) {
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "Warning: unknown option '%s' (ignored)\n", argv[i]);
         }
+    }
+
+    if (password_stdin) {
+        if (g_password) {
+            fprintf(stderr, "Error: --password and --password-stdin cannot be used together.\n");
+            return 1;
+        }
+        size_t password_capacity = 0;
+        ssize_t password_length = getline(&owned_password, &password_capacity, stdin);
+        if (password_length <= 0) {
+            fprintf(stderr, "Error: could not read password from stdin.\n");
+            free(owned_password);
+            return 1;
+        }
+        while (password_length > 0 &&
+               (owned_password[password_length - 1] == '\n' ||
+                owned_password[password_length - 1] == '\r')) {
+            owned_password[--password_length] = '\0';
+        }
+        if (password_length == 0) {
+            fprintf(stderr, "Error: password read from stdin was empty.\n");
+            free(owned_password);
+            return 1;
+        }
+        g_password = owned_password;
     }
 
     if (!output_dir) {
@@ -1672,6 +1704,12 @@ int main(int argc, char *argv[]) {
             crypto_free_keybag(&keybag);
         }
         free(kdata);
+        if (g_password) {
+            OPENSSL_cleanse(g_password, strlen(g_password));
+            g_password = NULL;
+        }
+        free(owned_password);
+        owned_password = NULL;
         LOG_NORMAL("");
     } else {
         if (g_password)
@@ -2107,6 +2145,11 @@ int main(int argc, char *argv[]) {
     /* ---- Cleanup --------------------------------------------------------- */
 cleanup:
     OPENSSL_cleanse(g_vek, sizeof(g_vek));
+    if (g_password)
+        OPENSSL_cleanse(g_password, strlen(g_password));
+    free(owned_password);
+    owned_password = NULL;
+    g_password = NULL;
     log_shutdown();
     if (g_data) munmap(g_data, g_data_size);
     if (fd >= 0) close(fd);

@@ -119,7 +119,7 @@ static void parse_drec(const uint8_t *block, uint64_t parent_id,
 
     uint64_t file_id = get_u64(block + val_pos);
     uint16_t flags   = get_u16(block + val_pos + 16);
-    bool     is_dir  = (flags & 0xF) == DT_DIR;
+    bool     is_dir  = (flags & 0xF) == APFS_DT_DIR;
 
     add_drec(parent_id, file_id,
              (const char *)(block + key_pos + 12), (uint16_t)name_len, is_dir);
@@ -526,7 +526,7 @@ void apfs_parse_btree_node(const uint8_t *block, uint64_t block_num) {
             if (val_pos + 16 < g_block_size && v_len >= 16) {
                 uint16_t flags_val = get_u16(block + val_pos + 16);
                 uint8_t  entry_type = flags_val & 0xF;
-                bool looks_like_drec = (entry_type == DT_DIR || entry_type == DT_REG);
+                bool looks_like_drec = (entry_type == APFS_DT_DIR || entry_type == APFS_DT_REG);
                 if (!looks_like_drec && key_pos + 12 <= g_block_size) {
                     uint32_t nl = get_u32(block + key_pos + 8) & 0x3FF;
                     if (nl > 0 && nl < 256 && key_pos + 12 + nl <= g_block_size)
