@@ -750,14 +750,25 @@ int recovery_extract_files(const char *files_dir, const char *orphan_dir,
         if (!ino || in_idx < 0) continue;
 
         /* Extension filter: skip files whose name doesn't match --filter-ext.
-         * Orphans have no meaningful filename so they're excluded when a filter
-         * is active. */
+         * True orphans have no meaningful filename and are excluded. A named
+         * drec with no resolved parent path is written under recovered_orphans,
+         * but its drec name remains meaningful for filtering. */
         if (g_filter_ext_count > 0) {
-            if (is_orphan || !util_matches_filter_ext(g_drecs[d_idx].name)) {
+            /* A damaged APFS tree can contain several directory records for one
+             * inode.  The work list intentionally deduplicates by inode, so its
+             * selected drec is not necessarily the record that supplied the
+             * resolved path.  Filter the resolved path when available; otherwise
+             * a valid target such as "file.7z" can be skipped because an older
+             * alias for the same inode had a different extension. */
+            bool true_orphan = (d_idx < 0);
+            const char *filter_name = true_orphan ? NULL
+                                    : (orig_path ? orig_path
+                                                 : g_drecs[d_idx].name);
+            if (true_orphan || !util_matches_filter_ext(filter_name)) {
                 /* Checkpoint as skipped so resume runs and inspect_checkpoint.py
                  * show accurate counts instead of reporting them as "remaining". */
                 if (in_idx >= 0) {
-                    if (!is_orphan) {
+                    if (!true_orphan) {
                         add_unrecovered(fi, full_path[0] ? full_path : "",
                                         ino ? ino->size : 0,
                                         "skipped by --filter-ext", false);

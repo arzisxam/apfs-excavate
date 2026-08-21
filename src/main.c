@@ -30,6 +30,8 @@
 #include <sys/mount.h>   /* statfs on macOS */
 #include <spawn.h>
 #include <sys/wait.h>
+#elif defined(__linux__)
+#include <sys/vfs.h>     /* statfs on Linux */
 #endif
 
 #include <openssl/crypto.h>
@@ -52,6 +54,13 @@
 
 #include "version.h"
 
+/* Metadata discovery must stay bounded.  Scanning a multi-terabyte mmap with
+ * memmem() before the real block scanner starts is both redundant and, for
+ * network/block-device backed images, can take hours.  Normal whole-disk
+ * layouts place GPT/APFS headers near the beginning; unusual layouts can
+ * still use --block to name the container superblock explicitly. */
+#define METADATA_DISCOVERY_LIMIT (64ULL * 1024ULL * 1024ULL)
+
 /* ============================================================================
  * Usage
  * ============================================================================
@@ -63,6 +72,8 @@ static void print_usage(const char *prog) {
     printf("Usage: %s <image> [output_dir] [options]\n\n", prog);
     printf("Options:\n");
     printf("  --password PWD      Password for encrypted volumes\n");
+    printf("  --password-stdin    Read the encrypted-volume password from stdin\n");
+    printf("  --vek-stdin         Read a raw 32-byte APFS volume key from stdin\n");
     printf("  --workers N         Scan threads (1–64, default 1; SSD only —\n");
     printf("                      multiple workers hurt performance on HDD)\n");
     printf("  --no-resume         Ignore existing checkpoints, start fresh\n");
@@ -138,7 +149,10 @@ static void detect_volume_features(bool cli_case_sensitive) {
     if (g_data_size < 64) return;
 
     const uint8_t *p = g_data;
-    const uint8_t *end = g_data + g_data_size - 64;
+    size_t scan_size = g_data_size;
+    if (scan_size > METADATA_DISCOVERY_LIMIT)
+        scan_size = (size_t)METADATA_DISCOVERY_LIMIT;
+    const uint8_t *end = g_data + scan_size - 64;
 
     while (p < end) {
         /* Look for "APSB" at offset+32 within aligned blocks. */
@@ -208,6 +222,20 @@ static const uint8_t *find_partition(void) {
         }
     }
 
+    /* A partition image (rather than a whole-disk image) starts directly
+     * with NXSB.  Prefer that O(1) check before GPT or signature searches. */
+    if (!found && g_data_size >= 80 &&
+        memcmp(g_data + 32, "NXSB", 4) == 0) {
+        uint32_t bs = get_u32(g_data + 36);
+        if (bs >= 4096 && bs <= 65536 && (bs & (bs - 1)) == 0) {
+            g_partition_offset = 0;
+            g_block_size       = bs;
+            active_sb          = g_data;
+            found              = true;
+            LOG_EXEC_ONLY("Container superblock found at image offset 0");
+        }
+    }
+
     /* ---- 2. GPT ---------------------------------------------------------- */
     if (!found && g_data_size > 1024 &&
         memcmp(g_data + 512, "EFI PART", 8) == 0) {
@@ -257,9 +285,12 @@ static const uint8_t *find_partition(void) {
         int count = 0;
 
         const uint8_t *p = g_data;
+        size_t search_size = g_data_size;
+        if (search_size > METADATA_DISCOVERY_LIMIT)
+            search_size = (size_t)METADATA_DISCOVERY_LIMIT;
+        const uint8_t *search_end = g_data + search_size;
         while (count < 64) {
-            const uint8_t *hit = memmem(p, g_data_size - (size_t)(p - g_data),
-                                        "NXSB", 4);
+            const uint8_t *hit = memmem(p, (size_t)(search_end - p), "NXSB", 4);
             if (!hit) break;
             positions[count++] = hit;
             p = hit + 1;
@@ -1320,6 +1351,11 @@ int main(int argc, char *argv[]) {
 
     const char *image_path = argv[1];
     const char *output_dir = NULL;
+    bool        password_stdin = false;
+    bool        vek_stdin = false;
+    bool        have_stdin_vek = false;
+    uint8_t     stdin_vek[32] = {0};
+    char       *owned_password = NULL;
     char        default_output[MAX_PATH_LEN];
     char        files_dir[MAX_PATH_LEN];    /* output_dir/recovered_files  — named files */
     char        orphan_dir[MAX_PATH_LEN];  /* output_dir/recovered_orphans — no-path files */
@@ -1329,6 +1365,10 @@ int main(int argc, char *argv[]) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--password") == 0 && i + 1 < argc) {
             g_password = argv[++i];
+        } else if (strcmp(argv[i], "--password-stdin") == 0) {
+            password_stdin = true;
+        } else if (strcmp(argv[i], "--vek-stdin") == 0) {
+            vek_stdin = true;
         } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
             g_workers = atoi(argv[++i]);
             if (g_workers < 1)  g_workers = 1;
@@ -1392,6 +1432,46 @@ int main(int argc, char *argv[]) {
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "Warning: unknown option '%s' (ignored)\n", argv[i]);
         }
+    }
+
+    if (vek_stdin && (password_stdin || g_password)) {
+        fprintf(stderr, "Error: --vek-stdin cannot be combined with a password option.\n");
+        return 1;
+    }
+
+    if (vek_stdin) {
+        size_t got = fread(stdin_vek, 1, sizeof(stdin_vek), stdin);
+        if (got != sizeof(stdin_vek)) {
+            OPENSSL_cleanse(stdin_vek, sizeof(stdin_vek));
+            fprintf(stderr, "Error: --vek-stdin requires exactly 32 raw key bytes.\n");
+            return 1;
+        }
+        have_stdin_vek = true;
+    }
+
+    if (password_stdin) {
+        if (g_password) {
+            fprintf(stderr, "Error: --password and --password-stdin cannot be used together.\n");
+            return 1;
+        }
+        size_t password_capacity = 0;
+        ssize_t password_length = getline(&owned_password, &password_capacity, stdin);
+        if (password_length <= 0) {
+            fprintf(stderr, "Error: could not read password from stdin.\n");
+            free(owned_password);
+            return 1;
+        }
+        while (password_length > 0 &&
+               (owned_password[password_length - 1] == '\n' ||
+                owned_password[password_length - 1] == '\r')) {
+            owned_password[--password_length] = '\0';
+        }
+        if (password_length == 0) {
+            fprintf(stderr, "Error: password read from stdin was empty.\n");
+            free(owned_password);
+            return 1;
+        }
+        g_password = owned_password;
     }
 
     if (!output_dir) {
@@ -1638,40 +1718,59 @@ int main(int argc, char *argv[]) {
         if (sig_warning_pending && !is_encrypted)
             LOG_WARN("No APFS signature (NXSB/APSB) in first 64 MB — "
                      "may not be an APFS image. Continuing anyway.");
-        if (is_encrypted && !g_password)
-            LOG_INFO("Volume is ENCRYPTED — use --password to decrypt");
+        if (is_encrypted && !g_password && !have_stdin_vek)
+            LOG_INFO("Volume is ENCRYPTED — provide a password or volume key");
         else if (is_encrypted && g_password)
             LOG_INFO("Volume is ENCRYPTED — key derivation required");
-        if (!is_encrypted || g_password)
+        else if (is_encrypted && have_stdin_vek)
+            LOG_INFO("Volume is ENCRYPTED — supplied volume key will be used");
+        if (!is_encrypted || g_password || have_stdin_vek)
             LOG_OK("Pre-flight passed");
     }
 
     if (is_encrypted) {
-        if (!g_password) {
-            LOG_ERROR("Password required for encrypted volume. Use --password <pwd>");
+        if (!g_password && !have_stdin_vek) {
+            LOG_ERROR("Password or volume key required for encrypted volume.");
             exit_code = 1; goto cleanup;
         }
-        LOG_PHASE(1, "Deriving encryption key");
-        crypto_find_volume_uuid();
+        if (have_stdin_vek) {
+            LOG_PHASE(1, "Loading encryption key");
+            memcpy(g_vek, stdin_vek, sizeof(g_vek));
+            crypto_aes_xts_init(&g_aes_xts, g_vek, g_vek + 16);
+            g_encryption_enabled = true;
+            result.vek_derived = true;
+            OPENSSL_cleanse(stdin_vek, sizeof(stdin_vek));
+            have_stdin_vek = false;
+            LOG_OK("Encryption key loaded from private stdin pipe");
+        } else {
+            LOG_PHASE(1, "Deriving encryption key");
+            crypto_find_volume_uuid();
 
-        uint8_t *kdata = NULL; size_t klen = 0;
-        if (!crypto_find_and_decrypt_keybag(&kdata, &klen)) {
-            LOG_ERROR("Failed to locate keybag.");
-            exit_code = 1; goto cleanup;
-        }
-        keybag_t keybag = {0};
-        if (crypto_parse_keybag(kdata, klen, &keybag)) {
-            if (crypto_derive_vek_from_password(&keybag)) {
-                result.vek_derived = true;
-                LOG_OK("Encryption key derived");
-            } else {
-                LOG_ERROR("Failed to derive encryption key — wrong password?");
-                crypto_free_keybag(&keybag); free(kdata);
+            uint8_t *kdata = NULL; size_t klen = 0;
+            if (!crypto_find_and_decrypt_keybag(&kdata, &klen)) {
+                LOG_ERROR("Failed to locate keybag.");
                 exit_code = 1; goto cleanup;
             }
-            crypto_free_keybag(&keybag);
+            keybag_t keybag = {0};
+            if (crypto_parse_keybag(kdata, klen, &keybag)) {
+                if (crypto_derive_vek_from_password(&keybag)) {
+                    result.vek_derived = true;
+                    LOG_OK("Encryption key derived");
+                } else {
+                    LOG_ERROR("Failed to derive encryption key — wrong password?");
+                    crypto_free_keybag(&keybag); free(kdata);
+                    exit_code = 1; goto cleanup;
+                }
+                crypto_free_keybag(&keybag);
+            }
+            free(kdata);
+            if (g_password) {
+                OPENSSL_cleanse(g_password, strlen(g_password));
+                g_password = NULL;
+            }
+            free(owned_password);
+            owned_password = NULL;
         }
-        free(kdata);
         LOG_NORMAL("");
     } else {
         if (g_password)
@@ -2107,6 +2206,12 @@ int main(int argc, char *argv[]) {
     /* ---- Cleanup --------------------------------------------------------- */
 cleanup:
     OPENSSL_cleanse(g_vek, sizeof(g_vek));
+    OPENSSL_cleanse(stdin_vek, sizeof(stdin_vek));
+    if (g_password)
+        OPENSSL_cleanse(g_password, strlen(g_password));
+    free(owned_password);
+    owned_password = NULL;
+    g_password = NULL;
     log_shutdown();
     if (g_data) munmap(g_data, g_data_size);
     if (fd >= 0) close(fd);

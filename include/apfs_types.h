@@ -35,8 +35,8 @@
 #define JOBJ_TYPE_DIR_REC      9
 
 /* Directory entry types */
-#define DT_DIR  4
-#define DT_REG  8
+#define APFS_DT_DIR  4
+#define APFS_DT_REG  8
 
 /* B-tree node flags */
 #define BTNODE_ROOT  0x0001
